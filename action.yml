@@ -1,0 +1,130 @@
+name: 'Atom Agent AI Code Review'
+description: 'AI-powered code review that scans your PR and posts findings as a comment. Grade your code in 60 seconds.'
+author: 'Atom Agent'
+branding:
+  icon: 'shield'
+  color: 'purple'
+
+inputs:
+  github-token:
+    description: 'GitHub token for posting PR comments (defaults to the automatic GITHUB_TOKEN)'
+    required: false
+    default: ${{ github.token }}
+  api-url:
+    description: 'Atom Agent API base URL'
+    required: false
+    default: 'https://app.atomagent.io'
+  fail-on-grade:
+    description: 'Fail the check if grade is at or below this level (e.g., "C", "D"). Leave empty to never fail.'
+    required: false
+    default: ''
+
+outputs:
+  grade:
+    description: 'The overall grade (A, B+, C, etc.)'
+  issues:
+    description: 'Total number of issues found'
+  high:
+    description: 'Number of high-severity issues'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Scan Repository
+      id: scan
+      shell: bash
+      env:
+        API_URL: ${{ inputs.api-url }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        FAIL_GRADE: ${{ inputs.fail-on-grade }}
+        REPO: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+      run: |
+        set -e
+
+        echo "🔍 Scanning $REPO with Atom Agent..."
+
+        # Call the scan API
+        RESPONSE=$(curl -s --max-time 300 -X POST "$API_URL/api/scan/repo" \
+          -H "Content-Type: application/json" \
+          -d "{\"repoUrl\":\"https://github.com/$REPO\"}")
+
+        # Parse results
+        GRADE=$(echo "$RESPONSE" | jq -r '.grade // "?"')
+        ISSUES=$(echo "$RESPONSE" | jq -r '.issueCount // 0')
+        HIGH=$(echo "$RESPONSE" | jq -r '.highCount // 0')
+        MEDIUM=$(echo "$RESPONSE" | jq -r '.mediumCount // 0')
+        LOW=$(echo "$RESPONSE" | jq -r '.lowCount // 0')
+        SUMMARY=$(echo "$RESPONSE" | jq -r '.summary // "Scan completed."')
+        USED_AI=$(echo "$RESPONSE" | jq -r '.usedAi // false')
+        DURATION=$(echo "$RESPONSE" | jq -r '.scanDurationMs // 0')
+        DURATION_S=$((DURATION / 1000))
+
+        echo "grade=$GRADE" >> $GITHUB_OUTPUT
+        echo "issues=$ISSUES" >> $GITHUB_OUTPUT
+        echo "high=$HIGH" >> $GITHUB_OUTPUT
+
+        # ─── Build PR comment ───────────────────
+        GRADE_EMOJI="🟢"
+        if [[ "$GRADE" == D* ]] || [[ "$GRADE" == "F" ]]; then GRADE_EMOJI="🔴"; fi
+        if [[ "$GRADE" == C* ]]; then GRADE_EMOJI="🟠"; fi
+        if [[ "$GRADE" == B* ]]; then GRADE_EMOJI="🟡"; fi
+
+        BADGE_URL="$API_URL/api/scan/badge?repo=$REPO"
+        RESULT_URL="$API_URL/scan/results/$REPO"
+
+        COMMENT="## $GRADE_EMOJI Atom Agent AI Code Review\n\n"
+        COMMENT+="[![Grade]($BADGE_URL)]($RESULT_URL)\n\n"
+        COMMENT+="| Grade | Issues | High | Medium | Low | Time |\n"
+        COMMENT+="|-------|--------|------|--------|-----|------|\n"
+        COMMENT+="| **$GRADE** | $ISSUES | $HIGH | $MEDIUM | $LOW | ${DURATION_S}s |\n\n"
+
+        if [ "$ISSUES" -gt 0 ]; then
+          COMMENT+="### Findings\n\n"
+          # Add each issue
+          echo "$RESPONSE" | jq -r '.issues[]? | "**\(.severity | ascii_upcase)** — \(.title)\n> \(.file)\(.line | if . > 0 then ":\(.)" else "" end)\n> \(.description)\n"' | while IFS= read -r line; do
+            COMMENT+="$line\n"
+          done
+        else
+          COMMENT+="✅ **No issues found.** Clean code!\n"
+        fi
+
+        COMMENT+="\n---\n*Scanned by [Atom Agent]($RESULT_URL) • AI-powered: $USED_AI • [Scan your repo free]($API_URL/scan)*"
+
+        # ─── Post PR comment ────────────────────
+        if [ -n "$PR_NUMBER" ] && [ "$PR_NUMBER" != "null" ]; then
+          echo "📝 Posting comment to PR #$PR_NUMBER..."
+
+          # Delete previous Atom Agent comment if exists
+          EXISTING=$(curl -s -H "Authorization: token $GITHUB_TOKEN" \
+            "https://api.github.com/repos/$REPO/issues/$PR_NUMBER/comments" | \
+            jq -r '.[] | select(.body | contains("Atom Agent AI Code Review")) | .id' | head -1)
+
+          if [ -n "$EXISTING" ]; then
+            curl -s -X DELETE -H "Authorization: token $GITHUB_TOKEN" \
+              "https://api.github.com/repos/$REPO/issues/comments/$EXISTING" > /dev/null
+          fi
+
+          # Post new comment
+          echo -e "$COMMENT" | jq -Rs '{body: .}' | \
+            curl -s -X POST -H "Authorization: token $GITHUB_TOKEN" \
+            -H "Content-Type: application/json" \
+            "https://api.github.com/repos/$REPO/issues/$PR_NUMBER/comments" \
+            -d @- > /dev/null
+
+          echo "✅ Comment posted to PR #$PR_NUMBER"
+        fi
+
+        # ─── Fail check if grade is too low ─────
+        if [ -n "$FAIL_GRADE" ]; then
+          GRADE_ORDER="A A- B+ B B- C+ C C- D+ D F"
+          GRADE_POS=$(echo $GRADE_ORDER | tr ' ' '\n' | grep -n "^${GRADE}$" | cut -d: -f1)
+          FAIL_POS=$(echo $GRADE_ORDER | tr ' ' '\n' | grep -n "^${FAIL_GRADE}$" | cut -d: -f1)
+
+          if [ -n "$GRADE_POS" ] && [ -n "$FAIL_POS" ] && [ "$GRADE_POS" -ge "$FAIL_POS" ]; then
+            echo "❌ Grade $GRADE is at or below threshold $FAIL_GRADE — failing check"
+            exit 1
+          fi
+        fi
+
+        echo "✅ Scan complete: Grade $GRADE, $ISSUES issues"
